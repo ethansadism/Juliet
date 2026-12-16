@@ -21,7 +21,7 @@ from scratch** — it has every sharp edge already smoothed.
   │   public/data/questions.json ──▶ Vue 3 + Pinia SPA ──▶ user browser
   │                                       │
   │                                       │ POST {op, token, ...}
-                                       ▼
+  │                                       ▼
 [PRIVATE Google Sheet]        ◀──── Apps Script Web App
   ├ _users (hashed pw)                       │
   ├ _progress (settings+active+knownIds)     │
