@@ -17,7 +17,7 @@ Vue 3 + Pinia 打造的手機優先模擬考站,題庫直接從 Google Sheet 拉
   匯出成 `public/data/questions.json`(免 API key,sheet 須為「知道連結的人可檢視」)
 - **進度**: `localStorage` 為主(離線可用)
 - **跨裝置同步(可選)**: Google Apps Script Web App,參見 `apps-script/Code.gs`
-- **登入**: SHA-256 + salt 存於 sheet 的 `_users` 隱藏分頁,Apps Script 驗證後簽 30 天 HMAC token
+- **登入**: SHA-256 + salt 存於另一份私人試算表,Apps Script 驗證後簽發 HMAC token
 
 ## 本機開發
 
@@ -47,8 +47,12 @@ npm run dev             # http://localhost:5173
 
 ## 帳號與後端
 
-帳號密碼以 SHA-256 + salt 儲存在 sheet 的隱藏分頁 `_users`,
-登入透過 Apps Script 驗證,前端只持有一個 30 天的 HMAC token。
+帳號密碼以 SHA-256 + salt 儲存在一份**獨立的私人試算表**(第一次執行 `seedAdmin` 時自動建立)。
+登入透過 Apps Script 驗證,前端只持有 HMAC token。
+
+> 題庫試算表對外公開,所以不能放帳號。隱藏分頁不是權限,看得到試算表的人就能下載隱藏分頁。
+> 從舊版升級請照 [`MIGRATION.md`](./MIGRATION.md) 做。
+
 **前端不再有任何明碼帳號**,因此本系統需要 Apps Script 後端才能登入。
 
 ### 一次性設定 Apps Script
@@ -70,14 +74,14 @@ npm run dev             # http://localhost:5173
 
 ### 跨裝置同步(隨後即啟用)
 
-只要設了 `SYNC_URL`,進度就會自動同步到 sheet 的另一個隱藏分頁 `_progress`:
+只要設了 `SYNC_URL`,進度就會自動同步到私人試算表的 `_progress` 分頁:
 
 - 每次答題/設定變更 1.5s debounce 後 push。
 - 登入時會 pull 一次,若雲端較新則覆蓋本機(last-writer-wins)。
 - 離線或 rate limit 時自動退化為純 localStorage 模式,
   下次連線會自動再 push。
 
-> 看不到資料?在試算表「檢視 → 顯示 → 隱藏的工作表」可以打開 `_users` / `_progress`。
+> 資料在 Google 雲端硬碟的「Juliet private data (do not share)」。不要把它設成連結共用。
 
 ## 題庫格式
 
@@ -104,6 +108,7 @@ npm run dev             # http://localhost:5173
 ```
 scripts/fetch-sheet.mjs   build 時抓 sheet → JSON
 apps-script/Code.gs       後端:登入 / 管理 / 進度同步
+test/                     後端測試(`npm test`,不連網路)
 src/
   main.js / App.vue / router.js
   styles.css              全域樣式(手機優先,深色)

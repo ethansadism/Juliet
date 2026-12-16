@@ -2,16 +2,26 @@
  * Juliet 模擬考 backend (Google Apps Script).
  *
  * Provides login, password management, and per-user progress sync.
- * All data is stored in two hidden tabs in the host spreadsheet:
+ *
+ * The host spreadsheet holds the QUESTIONS and must be readable by anyone
+ * with the link, because the site build downloads it. Accounts therefore
+ * live in a SEPARATE spreadsheet that only the owner can open:
  *
  *   _users     : username | displayName | role | salt | passwordHash | updatedAt
  *   _progress  : username | updatedAt    | snapshot
+ *   _exams     : one row per finished exam
+ *
+ * Never put these tabs in the question sheet. "Hidden" is a display
+ * setting, not a permission: anyone who can view a spreadsheet can copy or
+ * download all of it, hidden tabs included.
  *
  * Setup (one-off):
  *   1. Open the sheet → Extensions → Apps Script.
  *   2. Replace Code.gs with this file. Save.
  *   3. In the function dropdown choose `seedAdmin` and set the password
  *      inline below, then run it once. (You can rerun to reset the admin pw.)
+ *      The private spreadsheet is created on this first run.
+ *      Upgrading an older install? See MIGRATION.md instead.
  *   4. Deploy → New deployment → Web app.
  *        Execute as: Me.   Who has access: Anyone with the link.
  *   5. Copy the URL into your GitHub repo secret `SYNC_URL`.
@@ -41,6 +51,12 @@ const TOKEN_TTL_MS = 180 * 24 * 60 * 60 * 1000; // 180 days
 // the frontend detects expiry and prompts for re-login.
 const TOKEN_GRACE_MS = 365 * 24 * 60 * 60 * 1000; // 365 days
 
+// Script property holding the id of the private accounts spreadsheet.
+const DATA_ID_PROP = 'DATA_SPREADSHEET_ID';
+const DATA_FILE_NAME = 'Juliet private data (do not share)';
+
+const USERS_HEADERS = ['username', 'displayName', 'role', 'salt', 'passwordHash', 'updatedAt'];
+const PROGRESS_HEADERS = ['username', 'updatedAt', 'snapshot'];
 const EXAMS_HEADERS = [
   'username', 'examId', 'startedAt', 'finishedAt',
   'questionCount', 'correctCount',
@@ -58,17 +74,178 @@ function seedAdmin() {
   const username = 'admin';
   const password = 'CHANGE_ME_NOW';   // <-- edit, run once, then edit back
   const displayName = 'Administrator';
+  ensureDataStore_();
   upsertUser_(username, displayName, 'admin', password);
   Logger.log('Admin seeded: %s', username);
 }
 
 /** Convenience: list users to the Apps Script log. */
 function listUsersLog() {
-  const sh = sheet_(USERS_SHEET, ['username', 'displayName', 'role', 'salt', 'passwordHash', 'updatedAt']);
+  const sh = sheet_(USERS_SHEET, USERS_HEADERS);
   const data = sh.getDataRange().getValues();
   for (let i = 1; i < data.length; i++) {
     Logger.log('%s (%s) role=%s updated=%s', data[i][0], data[i][1], data[i][2], data[i][5]);
   }
+}
+
+// =====================================================================
+// Migration: move accounts out of the public question sheet
+// =====================================================================
+//
+// Older versions kept _users / _progress / _exams as hidden tabs in the
+// question sheet. Run these from the editor in order; MIGRATION.md has the
+// full walkthrough. Every step is safe to run again.
+
+/** Step 1. Copies accounts, progress and exams to the private spreadsheet.
+ *  Deletes nothing, so the live site keeps working meanwhile. */
+function migrate1_copyToPrivateStore() {
+  withLock_(function () {
+    ensureDataStore_();
+    const n = copyPublicTabs_();
+    Logger.log('Copied: %s users, %s progress rows, %s exams', n.users, n.progress, n.exams);
+    Logger.log('Private spreadsheet: %s', dataSpreadsheet_().getUrl());
+    Logger.log('NEXT: Deploy > Manage deployments > Edit > New version. Then run migrate2_removePublicTabs.');
+  });
+}
+
+/** Step 2. Run only after the new version is deployed. Picks up anything
+ *  written since step 1, checks every row arrived, then deletes the tabs. */
+function migrate2_removePublicTabs() {
+  withLock_(function () {
+    assertPrivate_(DriveApp.getFileById(dataSpreadsheet_().getId()), 'private spreadsheet');
+    copyPublicTabs_();
+    const missing = missingInPrivate_();
+    if (missing.length) {
+      throw new Error('Nothing deleted. Rows missing from the private copy: ' + missing.slice(0, 5).join(', '));
+    }
+    const host = SpreadsheetApp.getActive();
+    [USERS_SHEET, PROGRESS_SHEET, EXAMS_SHEET].forEach(function (name) {
+      const sh = host.getSheetByName(name);
+      if (sh) { host.deleteSheet(sh); Logger.log('Deleted public tab %s', name); }
+    });
+    logOldBackups_();
+    Logger.log('NEXT: run migrate3_resetAllPasswords.');
+  });
+}
+
+/** Step 3. The old hashes were downloadable, so treat every old password as
+ *  known. Issues a random one per user and signs everyone out. */
+function migrate3_resetAllPasswords() {
+  withLock_(function () {
+    const data = sheet_(USERS_SHEET, USERS_HEADERS).getDataRange().getValues();
+    const lines = [];
+    for (let i = 1; i < data.length; i++) {
+      if (!data[i][0]) continue;
+      const pw = randomPassword_();
+      upsertUser_(data[i][0], data[i][1], data[i][2] || 'user', pw);
+      lines.push(data[i][0] + '  ->  ' + pw);
+    }
+    // Tokens are signed with this secret; dropping it voids all of them.
+    PropertiesService.getScriptProperties().deleteProperty('SCRIPT_SECRET');
+    Logger.log('New passwords (send each person only their own):\n%s', lines.join('\n'));
+  });
+}
+
+function randomPassword_() {
+  // The first 12 hex digits of a v4 UUID are all random.
+  const h = Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+  return h.slice(0, 4) + '-' + h.slice(4, 8) + '-' + h.slice(8, 12);
+}
+
+function rowsOf_(ss, name) {
+  const sh = ss.getSheetByName(name);
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getDataRange().getValues().slice(1).filter(function (r) { return r[0] !== ''; });
+}
+
+/** Merges the public tabs into the private ones. The private copy wins
+ *  unless the public row is newer (progress) or finished when ours is not. */
+function copyPublicTabs_() {
+  const host = SpreadsheetApp.getActive();
+  const count = { users: 0, progress: 0, exams: 0 };
+
+  const ush = sheet_(USERS_SHEET, USERS_HEADERS);
+  rowsOf_(host, USERS_SHEET).forEach(function (r) {
+    if (findRow_(ush, r[0]) > 0) return;
+    ush.appendRow(r.slice(0, USERS_HEADERS.length));
+    count.users++;
+  });
+
+  const psh = sheet_(PROGRESS_SHEET, PROGRESS_HEADERS);
+  rowsOf_(host, PROGRESS_SHEET).forEach(function (r) {
+    const row = findRow_(psh, r[0]);
+    const values = r.slice(0, PROGRESS_HEADERS.length);
+    if (row < 0) psh.appendRow(values);
+    else if (time_(r[1]) > time_(psh.getRange(row, 2).getValue())) {
+      psh.getRange(row, 1, 1, values.length).setValues([values]);
+    } else return;
+    count.progress++;
+  });
+
+  const esh = sheet_(EXAMS_SHEET, EXAMS_HEADERS);
+  const at = {};
+  esh.getDataRange().getValues().forEach(function (r, i) {
+    if (i > 0) at[examKey_(r)] = { row: i + 1, finished: !!r[3] };
+  });
+  const firstNew = esh.getLastRow() + 1;
+  const fresh = [];
+  rowsOf_(host, EXAMS_SHEET).forEach(function (r) {
+    const have = at[examKey_(r)];
+    const values = EXAMS_HEADERS.map(function (_, i) { return r[i] === undefined ? '' : r[i]; });
+    if (!have) {
+      at[examKey_(r)] = { row: firstNew + fresh.length, finished: !!r[3] };
+      fresh.push(values);
+    } else if (!have.finished && r[3]) {
+      if (have.row >= firstNew) fresh[have.row - firstNew] = values;
+      else esh.getRange(have.row, 1, 1, values.length).setValues([values]);
+      have.finished = true;
+    } else return;
+    count.exams++;
+  });
+  appendRows_(esh, fresh);
+  return count;
+}
+
+// One write for all rows. appendRow per exam could hit the 6-minute limit.
+function appendRows_(sh, rows) {
+  if (!rows.length) return;
+  const first = sh.getLastRow() + 1;
+  const short = first + rows.length - 1 - sh.getMaxRows();
+  if (short > 0) sh.insertRowsAfter(sh.getMaxRows(), short);
+  sh.getRange(first, 1, rows.length, rows[0].length).setValues(rows);
+}
+
+function missingInPrivate_() {
+  const host = SpreadsheetApp.getActive();
+  const priv = dataSpreadsheet_();
+  const out = [];
+  [[USERS_SHEET, userKey_], [PROGRESS_SHEET, userKey_], [EXAMS_SHEET, examKey_]].forEach(function (t) {
+    const have = new Set(rowsOf_(priv, t[0]).map(t[1]));
+    rowsOf_(host, t[0]).forEach(function (r) {
+      if (!have.has(t[1](r))) out.push(t[0] + ':' + t[1](r));
+    });
+  });
+  return out;
+}
+
+function userKey_(r) { return String(r[0]); }
+function examKey_(r) { return JSON.stringify([String(r[0]), String(r[1])]); }
+
+// Sheets may hand an ISO string back as a Date, so compare as numbers.
+function time_(v) {
+  const t = new Date(v).getTime();
+  return isNaN(t) ? 0 : t;
+}
+
+/** Backups made before the migration still contain the old hashes. */
+function logOldBackups_() {
+  const parents = DriveApp.getFileById(SpreadsheetApp.getActive().getId()).getParents();
+  const parent = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
+  const it = parent.getFoldersByName(BACKUP_FOLDER_NAME);
+  if (!it.hasNext()) return;
+  const folder = it.next();
+  Logger.log('Old backups still hold the old hashes. Folder: %s  link sharing: %s',
+    folder.getUrl(), folder.getSharingAccess());
 }
 
 // =====================================================================
@@ -199,7 +376,7 @@ function handleGetAll_(params) {
 // =====================================================================
 
 function readProgress_(username) {
-  const sh = sheet_(PROGRESS_SHEET, ['username', 'updatedAt', 'snapshot']);
+  const sh = sheet_(PROGRESS_SHEET, PROGRESS_HEADERS);
   const row = findRow_(sh, username);
   if (row < 0) return null;
   let snap = null;
@@ -218,7 +395,7 @@ function readProgress_(username) {
 }
 
 function writeProgressRow_(username, snap) {
-  const sh = sheet_(PROGRESS_SHEET, ['username', 'updatedAt', 'snapshot']);
+  const sh = sheet_(PROGRESS_SHEET, PROGRESS_HEADERS);
   const row = findRow_(sh, username);
   const ts = new Date().toISOString();
   const blob = JSON.stringify(snap ?? null);
@@ -326,7 +503,7 @@ function parseJson_(s, dflt) {
 function handleAdminListUsers_(body) {
   const session = requireSession_(body);
   if (session.role !== 'admin') return { error: 'forbidden' };
-  const sh = sheet_(USERS_SHEET, ['username', 'displayName', 'role', 'salt', 'passwordHash', 'updatedAt']);
+  const sh = sheet_(USERS_SHEET, USERS_HEADERS);
   const data = sh.getDataRange().getValues();
   const users = [];
   for (let i = 1; i < data.length; i++) {
@@ -362,11 +539,11 @@ function handleAdminDeleteUser_(body) {
   const username = String(body.username || '').trim();
   if (!username) return { error: 'missing username' };
   if (username === session.username) return { error: "can't delete self" };
-  const sh = sheet_(USERS_SHEET, ['username', 'displayName', 'role', 'salt', 'passwordHash', 'updatedAt']);
+  const sh = sheet_(USERS_SHEET, USERS_HEADERS);
   const row = findRow_(sh, username);
   if (row > 0) sh.deleteRow(row);
   // Clean up progress + exams too.
-  const psh = sheet_(PROGRESS_SHEET, ['username', 'updatedAt', 'snapshot']);
+  const psh = sheet_(PROGRESS_SHEET, PROGRESS_HEADERS);
   const prow = findRow_(psh, username);
   if (prow > 0) psh.deleteRow(prow);
   const esh = sheet_(EXAMS_SHEET, EXAMS_HEADERS);
@@ -381,13 +558,35 @@ function handleAdminDeleteUser_(body) {
 // Sheet helpers
 // =====================================================================
 
+// The private spreadsheet. Fails loudly when it has not been set up: the
+// old fallback of creating the tabs in the host sheet is what exposed them.
+function dataSpreadsheet_() {
+  const id = PropertiesService.getScriptProperties().getProperty(DATA_ID_PROP);
+  if (!id) throw new Error('private data store not set up, see MIGRATION.md');
+  return SpreadsheetApp.openById(id);
+}
+
+function ensureDataStore_() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty(DATA_ID_PROP)) return;
+  const ss = SpreadsheetApp.create(DATA_FILE_NAME);
+  assertPrivate_(DriveApp.getFileById(ss.getId()), 'private spreadsheet');
+  props.setProperty(DATA_ID_PROP, ss.getId());
+}
+
+function assertPrivate_(item, label) {
+  const access = item.getSharingAccess();
+  if (access !== DriveApp.Access.PRIVATE) {
+    throw new Error(label + ' is shared by link (' + access + '). Set it to Restricted, then run again.');
+  }
+}
+
 function sheet_(name, headers) {
-  const ss = SpreadsheetApp.getActive();
+  const ss = dataSpreadsheet_();
   let sh = ss.getSheetByName(name);
   if (!sh) {
     sh = ss.insertSheet(name);
     sh.appendRow(headers);
-    sh.hideSheet();
   }
   return sh;
 }
@@ -401,7 +600,7 @@ function findRow_(sh, key) {
 }
 
 function findUser_(username) {
-  const sh = sheet_(USERS_SHEET, ['username', 'displayName', 'role', 'salt', 'passwordHash', 'updatedAt']);
+  const sh = sheet_(USERS_SHEET, USERS_HEADERS);
   const row = findRow_(sh, username);
   if (row < 0) return null;
   const v = sh.getRange(row, 1, 1, 6).getValues()[0];
@@ -417,7 +616,7 @@ function findUser_(username) {
 }
 
 function upsertUser_(username, displayName, role, passwordOrNull) {
-  const sh = sheet_(USERS_SHEET, ['username', 'displayName', 'role', 'salt', 'passwordHash', 'updatedAt']);
+  const sh = sheet_(USERS_SHEET, USERS_HEADERS);
   const row = findRow_(sh, username);
   const ts = new Date().toISOString();
   if (row < 0) {
@@ -543,10 +742,11 @@ function json_(obj) {
 //   2. The first time it (or runOneShotBackup) runs Drive permissions
 //      will be requested — accept them.
 //
-// Each backup creates a Google Sheets copy named
-//   "Juliet backup YYYY-MM-DDTHH-mm-ss-sssZ (reason)"
-// in a sibling folder called "Juliet Backups". Anything older than
-// 24h whose name starts with "Juliet backup " is moved to trash.
+// Each backup copies two files: the private accounts ("data") and the
+// question sheet ("questions"), named
+//   "Juliet backup data YYYY-MM-DDTHH-mm-ss-sssZ (reason)"
+// into a folder called "Juliet Backups" next to the private spreadsheet.
+// See pruneOldBackups_ for how long copies are kept.
 
 const BACKUP_FOLDER_NAME = 'Juliet Backups';
 // 24h of backups is no use against a fault that stayed invisible for 78
@@ -593,26 +793,26 @@ function scheduleOneShotBackup_() {
 
 function runBackup_(reason) {
   try {
-    const ss = SpreadsheetApp.getActive();
     const folder = backupsFolder_();
-    const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const name = 'Juliet backup ' + ts + ' (' + (reason || 'manual') + ')';
-    DriveApp.getFileById(ss.getId()).makeCopy(name, folder);
+    const suffix = new Date().toISOString().replace(/[:.]/g, '-') + ' (' + (reason || 'manual') + ')';
+    DriveApp.getFileById(dataSpreadsheet_().getId()).makeCopy('Juliet backup data ' + suffix, folder);
+    DriveApp.getFileById(SpreadsheetApp.getActive().getId()).makeCopy('Juliet backup questions ' + suffix, folder);
     pruneOldBackups_(folder);
-    Logger.log('Backup OK: %s', name);
+    Logger.log('Backup OK: %s', suffix);
   } catch (err) {
     Logger.log('Backup failed: %s', err);
   }
 }
 
 function backupsFolder_() {
-  const ss = SpreadsheetApp.getActive();
-  const file = DriveApp.getFileById(ss.getId());
-  const parents = file.getParents();
+  // Next to the private file, not the question sheet: that one may sit in
+  // a folder shared by link, and new files inherit the folder's sharing.
+  const parents = DriveApp.getFileById(dataSpreadsheet_().getId()).getParents();
   const parent = parents.hasNext() ? parents.next() : DriveApp.getRootFolder();
   const it = parent.getFoldersByName(BACKUP_FOLDER_NAME);
-  if (it.hasNext()) return it.next();
-  return parent.createFolder(BACKUP_FOLDER_NAME);
+  const folder = it.hasNext() ? it.next() : parent.createFolder(BACKUP_FOLDER_NAME);
+  assertPrivate_(folder, 'backup folder');
+  return folder;
 }
 
 function pruneOldBackups_(folder) {
@@ -634,7 +834,9 @@ function pruneOldBackups_(folder) {
   }
   older.sort(function (a, b) { return a.t - b.t; });
   for (var i = 0; i < older.length; i++) {
-    const day = Utilities.formatDate(
+    // Keyed by kind as well, or a day would keep only one of the two files.
+    const kind = older[i].file.getName().indexOf('Juliet backup questions ') === 0 ? 'q' : 'd';
+    const day = kind + Utilities.formatDate(
       new Date(older[i].t), Session.getScriptTimeZone(), 'yyyy-MM-dd');
     if (keptDays[day]) older[i].file.setTrashed(true);
     else keptDays[day] = true;

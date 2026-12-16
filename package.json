@@ -8,7 +8,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "fetch:sheet": "node scripts/fetch-sheet.mjs",
-    "prebuild": "node scripts/fetch-sheet.mjs"
+    "prebuild": "node scripts/fetch-sheet.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "pinia": "^2.2.4",
