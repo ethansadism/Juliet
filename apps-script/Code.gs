@@ -733,7 +733,7 @@ function json_(obj) {
 }
 
 // =====================================================================
-// Backup: hourly cron + post-submit one-shot, 24h retention
+// Backup: hourly cron + post-submit one-shot, only when something changed
 // =====================================================================
 //
 // Setup (one-shot, from Apps Script editor):
@@ -746,6 +746,9 @@ function json_(obj) {
 // question sheet ("questions"), named
 //   "Juliet backup data YYYY-MM-DDTHH-mm-ss-sssZ (reason)"
 // into a folder called "Juliet Backups" next to the private spreadsheet.
+// A file that has not changed since its last backup is skipped. Trashed
+// copies still use Drive storage for 30 days, so copying an idle site every
+// hour would keep about 1,400 useless files around.
 // See pruneOldBackups_ for how long copies are kept.
 
 const BACKUP_FOLDER_NAME = 'Juliet Backups';
@@ -795,13 +798,39 @@ function runBackup_(reason) {
   try {
     const folder = backupsFolder_();
     const suffix = new Date().toISOString().replace(/[:.]/g, '-') + ' (' + (reason || 'manual') + ')';
-    DriveApp.getFileById(dataSpreadsheet_().getId()).makeCopy('Juliet backup data ' + suffix, folder);
-    DriveApp.getFileById(SpreadsheetApp.getActive().getId()).makeCopy('Juliet backup questions ' + suffix, folder);
+    const copied = ['data', 'questions'].filter(function (kind) {
+      const ss = kind === 'data' ? dataSpreadsheet_() : SpreadsheetApp.getActive();
+      return backupIfChanged_(kind, DriveApp.getFileById(ss.getId()), folder, suffix);
+    });
     pruneOldBackups_(folder);
-    Logger.log('Backup OK: %s', suffix);
+    Logger.log('Backup OK: %s', copied.length ? copied.join(' + ') + ' ' + suffix : 'nothing changed');
   } catch (err) {
     Logger.log('Backup failed: %s', err);
   }
+}
+
+function backupIfChanged_(kind, file, folder, suffix) {
+  const props = PropertiesService.getScriptProperties();
+  const key = 'BACKED_UP_' + kind;
+  // Read before copying, so an edit made during the copy is caught next time.
+  const updated = String(file.getLastUpdated().getTime());
+  if (props.getProperty(key) === updated && hasBackup_(folder, kind)) return false;
+  file.makeCopy('Juliet backup ' + kind + ' ' + suffix, folder);
+  props.setProperty(key, updated);
+  return true;
+}
+
+function backupKind_(name) {
+  return name.indexOf('Juliet backup questions ') === 0 ? 'questions' : 'data';
+}
+
+function hasBackup_(folder, kind) {
+  const files = folder.getFiles();
+  while (files.hasNext()) {
+    const name = files.next().getName();
+    if (name.indexOf('Juliet backup ' + kind + ' ') === 0) return true;
+  }
+  return false;
 }
 
 function backupsFolder_() {
@@ -817,28 +846,26 @@ function backupsFolder_() {
 
 function pruneOldBackups_(folder) {
   const now = Date.now();
-  const hourlyCutoff = now - BACKUP_RETENTION_MS;
-  const dailyCutoff = now - BACKUP_DAILY_RETENTION_MS;
-  // Past the hourly window keep the first backup of each day, so a month
-  // of daily restore points survives without unbounded growth.
-  const keptDays = {};
+  const byKind = { data: [], questions: [] };
   const files = folder.getFiles();
-  const older = [];
   while (files.hasNext()) {
     const f = files.next();
     if (f.getName().indexOf('Juliet backup ') !== 0) continue;
-    const t = f.getDateCreated().getTime();
-    if (t >= hourlyCutoff) continue; // inside the hourly window
-    if (t < dailyCutoff) { f.setTrashed(true); continue; }
-    older.push({ file: f, t: t });
+    byKind[backupKind_(f.getName())].push({ file: f, t: f.getDateCreated().getTime() });
   }
-  older.sort(function (a, b) { return a.t - b.t; });
-  for (var i = 0; i < older.length; i++) {
-    // Keyed by kind as well, or a day would keep only one of the two files.
-    const kind = older[i].file.getName().indexOf('Juliet backup questions ') === 0 ? 'q' : 'd';
-    const day = kind + Utilities.formatDate(
-      new Date(older[i].t), Session.getScriptTimeZone(), 'yyyy-MM-dd');
-    if (keptDays[day]) older[i].file.setTrashed(true);
-    else keptDays[day] = true;
-  }
+  Object.keys(byKind).forEach(function (kind) {
+    const list = byKind[kind].sort(function (a, b) { return a.t - b.t; });
+    // The newest copy is never removed, whatever its age. An unchanged file
+    // gets no new backups, so age alone would end up deleting the only one.
+    list.pop();
+    // Past the hourly window keep the first backup of each day, so a month
+    // of daily restore points survives without unbounded growth.
+    const keptDays = {};
+    list.forEach(function (b) {
+      if (b.t >= now - BACKUP_RETENTION_MS) return;
+      const day = Utilities.formatDate(new Date(b.t), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+      if (b.t < now - BACKUP_DAILY_RETENTION_MS || keptDays[day]) b.file.setTrashed(true);
+      else keptDays[day] = true;
+    });
+  });
 }

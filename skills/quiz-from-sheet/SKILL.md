@@ -136,6 +136,8 @@ These are bugs we already hit and fixed; preserve the fixes:
   quota.
 - Drive copy of a sheet takes a few seconds; debouncing the post-submit
   trigger to fire ~60s after the last submit coalesces bursts cleanly.
+- Skip files that have not changed since their last backup. Trashed copies
+  still use Drive storage for 30 days, so hourly copies of an idle site pile up.
 
 ### GitHub Pages quirks
 - `vite.config.js` `base = '/<repo>/'` is required for non-custom domains;

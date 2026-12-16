@@ -37,6 +37,10 @@ function world() {
   const logs = []
   const props = new Map()
   const w = { files, folders, logs, props, newFileAccess: 'PRIVATE', copies: [] }
+  w.addBackup = (folder, name, created) => {
+    const f = { created, getName: () => name, getDateCreated: () => new Date(f.created), setTrashed: () => { folder.files = folder.files.filter((x) => x !== f) } }
+    folder.files.push(f)
+  }
   const iter = (xs) => { let i = 0; return { hasNext: () => i < xs.length, next: () => xs[i++] } }
   const mkFolder = (name, access = 'PRIVATE') => {
     const f = {
@@ -61,7 +65,8 @@ function world() {
     }
     const file = {
       access, parent, getParents: () => iter([file.parent]), getSharingAccess: () => file.access,
-      makeCopy: (n, folder) => { w.copies.push({ n, folder }); folder.files.push({ getName: () => n, getDateCreated: () => new Date(), setTrashed() {} }) },
+      updated: 1, getLastUpdated: () => new Date(file.updated),
+      makeCopy: (n, folder) => { w.copies.push({ n, folder }); w.addBackup(folder, n, Date.now()) },
     }
     files.set(id, { ss, file })
     return ss
@@ -218,4 +223,38 @@ test('backups cover both files and land in a private folder', () => {
   app.run('runHourlyBackup')
   assert.deepEqual(w.copies.map((c) => c.n.split(' ')[2]), ['data', 'questions'])
   assert.ok(w.copies.every((c) => c.folder.access === 'PRIVATE'))
+})
+
+test('an idle site is not copied again, a changed file is', () => {
+  const w = world()
+  legacy(w)
+  const app = load(w)
+  app.run('migrate1_copyToPrivateStore')
+  for (let i = 0; i < 24; i++) app.run('runHourlyBackup')
+  assert.equal(w.copies.length, 2)
+  w.files.get(w.props.get('DATA_SPREADSHEET_ID')).file.updated = 2
+  app.run('runHourlyBackup')
+  assert.deepEqual(w.copies.slice(2).map((c) => c.n.split(' ')[2]), ['data'])
+  const folder = w.copies[0].folder
+  folder.files = []
+  app.run('runHourlyBackup')
+  assert.equal(folder.files.length, 2, 'deleted backups are made again')
+})
+
+test('retention: a day of hourly copies, a month of daily ones, never the last one', () => {
+  const w = world()
+  legacy(w)
+  const app = load(w)
+  app.run('migrate1_copyToPrivateStore')
+  app.run('runHourlyBackup')
+  const folder = w.copies[0].folder
+  const H = 3600e3
+  folder.files = []
+  for (let h = 1; h <= 60 * 24; h++) w.addBackup(folder, `Juliet backup data h${h}`, Date.now() - h * H)
+  w.addBackup(folder, 'Juliet backup questions only', Date.now() - 90 * 24 * H)
+  app.run('runHourlyBackup')
+  const names = folder.files.map((f) => f.getName())
+  assert.ok(names.includes('Juliet backup questions only'))
+  const data = names.filter((n) => n.includes('data'))
+  assert.ok(data.length >= 50 && data.length <= 56, `kept ${data.length}`)
 })
