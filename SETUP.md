@@ -101,5 +101,5 @@ ln -s "$(pwd)/skills/quiz-from-sheet" ~/.claude/skills/quiz-from-sheet
 | Login fails with `登入後端未設定` | `SYNC_URL` secret missing or wrong; re-run Actions after fixing. |
 | Apps Script log: "exceeds 50000 chars" cell write | Should not happen post-refactor; if it does, the user has somehow returned to v1 schema. Force-pull the latest frontend code and have them log out + back in. |
 | `private data store not set up` | Run `seedAdmin` (new site) or follow `MIGRATION.md` (existing site). |
-| Backup folder fills up with copies | Already capped at 24h retention by `pruneOldBackups_`. If you see unbounded growth, check the hourly trigger is actually firing in Apps Script → Triggers. |
+| Backup folder fills up with copies | Unchanged files are skipped. `pruneOldBackups_` keeps a day of hourly copies and 30 daily ones. Removed copies sit in the Drive trash, and use storage, for another 30 days. |
 | User sees old questions after sheet edit | They need to hard-refresh. Question JSON has `cache: 'no-cache'` on fetch, but the index.html / asset bundle is still subject to CDN caching for ~10 min. |
