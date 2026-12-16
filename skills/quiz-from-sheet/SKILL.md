@@ -1,6 +1,6 @@
 ---
 name: quiz-from-sheet
-description: Scaffold a mobile-first quiz/practice web app linked to a Google Sheet, deployed on GitHub Pages, with Apps Script for auth and cross-device progress sync. Use this when the user has a sheet of multiple-choice questions and wants a low-cost study/exam-prep site for a small group (<50 users). The user does NOT need a full backend — Apps Script + a hidden tab is enough. Mentions like "模擬考", "exam practice", "spreadsheet to website", "quiz app" are good triggers.
+description: Scaffold a mobile-first quiz/practice web app linked to a Google Sheet, deployed on GitHub Pages, with Apps Script for auth and cross-device progress sync. Use this when the user has a sheet of multiple-choice questions and wants a low-cost study/exam-prep site for a small group (<50 users). The user does NOT need a full backend — Apps Script + a private spreadsheet is enough. Mentions like "模擬考", "exam practice", "spreadsheet to website", "quiz app" are good triggers.
 ---
 
 # Quiz-from-sheet pattern
@@ -22,9 +22,10 @@ from scratch** — it has every sharp edge already smoothed.
   │                                       │
   │                                       │ POST {op, token, ...}
   │                                       ▼
-  └ _users (hashed pw)        ◀──── Apps Script Web App
-    _progress (settings+active+knownIds)     │
-    _exams (one row per finished exam)       │
+[PRIVATE Google Sheet]        ◀──── Apps Script Web App
+  ├ _users (hashed pw)                       │
+  ├ _progress (settings+active+knownIds)     │
+  └ _exams (one row per finished exam)       │
                                              ▼
                                        Drive: Juliet Backups/
                                        (hourly + post-submit, 24h retention)
@@ -116,6 +117,10 @@ These are bugs we already hit and fixed; preserve the fixes:
   lands on a blank exam screen with no way back.
 
 ### Auth model (Apps Script)
+- **Accounts never go in the question sheet.** That sheet is readable by
+  anyone with the link, and hidden tabs are included in downloads and
+  copies. `Code.gs` creates a separate private spreadsheet and refuses to
+  run if that file is shared by link.
 - Passwords: SHA-256(salt + password), salt = `Utilities.getUuid()`.
 - Sessions: stateless HMAC over `username|role|expiresAt`, key in
   `PropertiesService.getScriptProperties()`, auto-generated on first call.
